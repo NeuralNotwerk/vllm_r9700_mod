@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-r9700-mod"
+version = "0.1.0"
+description = "vLLM plugin: RDNA4 (Radeon AI PRO R9700, gfx1201) kernels for MXFP4 W4A8 and friends"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+# vllm, torch and triton come from the base image; not pinned here so pip never
+# replaces the ROCm builds.
+dependencies = []
+
+[project.entry-points."vllm.general_plugins"]
+r9700_mod = "vllm_r9700_mod:register"
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.setuptools.packages.find]
+include = ["vllm_r9700_mod*"]

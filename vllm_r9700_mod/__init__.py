@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: Apache-2.0
+"""vllm-r9700-mod: RDNA4 (Radeon AI PRO R9700 / RX 9070, gfx1201) kernels for
+quantized formats that upstream vLLM only accelerates on CDNA.
+
+Loaded by vLLM through the `vllm.general_plugins` entry point in every process
+(API server and GPU workers). On any platform other than ROCm gfx12 it does
+nothing. Set VLLM_R9700_MOD=0 to disable.
+"""
+
+from __future__ import annotations
+
+__version__ = "0.1.0"
+
+_done = False
+
+
+def register() -> None:
+    global _done
+    if _done:
+        return
+    _done = True
+
+    from ._platform import rdna4_supported
+
+    ok, reason = rdna4_supported()
+    from vllm.logger import init_logger
+
+    logger = init_logger("vllm.plugins.r9700_mod")
+    if not ok:
+        logger.debug("vllm-r9700-mod inactive: %s", reason)
+        return
+
+    from .linear import install_linear_kernel, patch_quark_w4a8, register_op
+
+    register_op()
+    install_linear_kernel()
+    patch_quark_w4a8()
+    logger.info(
+        "vllm-r9700-mod %s active: W4A8 MXFP4 linear (compressed-tensors, Quark)",
+        __version__,
+    )
