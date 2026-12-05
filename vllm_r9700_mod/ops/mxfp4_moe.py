@@ -37,6 +37,8 @@ from .mxfp4_w4a8 import _e2m1_to_e4m3_bits, _e8m0_to_f32
         triton.Config({"BLOCK_N": 256}, num_warps=8),
     ],
     key=["N", "K", "BLOCK_M", "ACT_MODE", "EM_BUCKET"],
+    # Stored in Triton's cache dir; the image points it at the vLLM cache volume.
+    cache_results=True,
 )
 @triton.jit
 def _moe_mxfp4_gemm_kernel(

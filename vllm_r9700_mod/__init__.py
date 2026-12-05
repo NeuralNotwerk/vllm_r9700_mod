@@ -58,6 +58,9 @@ def register() -> None:
     int4.register_op()
     int4.patch_wna4_int()
     moe.patch_mxfp4_moe_method()
+    from . import warmup
+
+    warmup.install()
     logger.info(
         "vllm-r9700-mod %s active: MXFP4 W4A8/W4A4 linear (compressed-tensors, "
         "Quark), INT4 W4A4 linear (compressed-tensors), MXFP4 MoE experts "

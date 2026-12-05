@@ -71,11 +71,14 @@ RUN VLLM_R9700_MOD_ARCHS="${R9700_ARCHS}" python3 -c \
 #   near 15 tok/s per stream. 0 restores normal graph dispatch.
 # - HSA_ENABLE_IPC_MODE_LEGACY=1 (base image) makes RCCL's hipIpcGetMemHandle
 #   fail between R9700s, so tensor parallelism cannot start.
+# - TRITON_CACHE_DIR under /root/.cache/vllm: mount that directory as a volume
+#   and compiled kernels plus the plugin's autotune results survive restarts.
 ENV DEBUG_CLR_DEVICE_ORDERING_EDGE=0 \
-    HSA_ENABLE_IPC_MODE_LEGACY=0
+    HSA_ENABLE_IPC_MODE_LEGACY=0 \
+    TRITON_CACHE_DIR=/root/.cache/vllm/triton
 
 # Entrypoint: `vllm serve "$@"`, adding --tensor-parallel-size N
-# --enable-expert-parallel when N > 1 GPUs are visible and no parallelism was
+# when N > 1 GPUs are visible and no parallelism was
 # given (VLLM_R9700_AUTO_TP=0 disables). The plugin itself also applies the two
 # runtime settings above at load, for images not built from this file.
 COPY docker/entrypoint.sh /usr/local/bin/vllm-r9700-entrypoint

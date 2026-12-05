@@ -66,6 +66,8 @@ def _e8m0_to_f32(s):
         triton.Config({"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 64}, num_warps=8),
     ],
     key=["M_BUCKET", "N", "K", "ACT_MX"],
+    # Stored in Triton's cache dir; the image points it at the vLLM cache volume.
+    cache_results=True,
 )
 @triton.jit
 def _mxfp4_w4a8_gemm_kernel(

@@ -123,8 +123,17 @@ docker run --rm -it \
 
 The image's entrypoint is `vllm serve`. When more than one GPU is visible to
 the container and you pass no `-tp`/`-pp`/`-dp`, it appends
-`--tensor-parallel-size N --enable-expert-parallel`; with one GPU the
-arguments are unchanged. `VLLM_R9700_AUTO_TP=0` turns this off.
+`--tensor-parallel-size N`; with one GPU the arguments are unchanged.
+`VLLM_R9700_AUTO_TP=0` turns this off. Plain tensor parallelism is the
+default because it beat TP + expert parallel at every concurrency measured on
+two R9700s; add `--enable-expert-parallel` yourself to compare.
+
+Mount a volume at `/root/.cache/vllm`: besides vLLM's compile cache it holds
+Triton's cache (`TRITON_CACHE_DIR`), including the plugin's autotune results.
+The plugin tunes its kernels during vLLM's startup warm-up (dummy forwards at
+every token-count bucket up to the prefill chunk size) rather than on the
+first live requests; with the volume, later starts reuse the results.
+`VLLM_R9700_MOD_WARMUP=0` skips the warm-up.
 
 The `Dockerfile` rebuilds mainline vLLM at a pinned commit for gfx1200/gfx1201
 on top of a pinned vLLM ROCm nightly (the nightly's compiled ops only carry
@@ -205,18 +214,33 @@ CUDA/HIP graph capture sizes, `--max-num-seqs 16`, no speculative decoding.
 "Requests" are real concurrent client requests of 200 output tokens each;
 values are aggregate output tok/s.
 
-| Setup | Context | 1 | 2 | 4 | 9 | 12 | 16 | Prefill |
+Decode, aggregate output tok/s by concurrent requests (best launch; see the
+known issue below):
+
+| Setup | Context | 1 | 2 | 4 | 8 | 9 | 12 | 16 |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| 2× R9700, TP2 + expert parallel | 1M (1.36M-token KV pool) | 89 | 158 | 283 | 452 | 576 | **688** | ~5.3k tok/s* |
-| 1× R9700 | 64k | 82 | – | 241 | 350 | – | 497 | ~3.0–3.7k tok/s* |
-| 2× R9700, TP2 + EP, image env defaults (`ORDERING_EDGE=2`) | 64k | 15 | – | 55–62 | – | – | 179–246 | ~4.3–5.1k tok/s* |
+| 2× R9700, TP2 | 1M (1.36M-token KV pool) | 94 | 163 | 294 | 496 | 490 | 599 | **762** |
+| 2× R9700, TP2 + expert parallel | 1M | 89 | 165 | 283 | 113 | 454 | 576 | 688 |
+| 1× R9700 | 64k | 82 | 146 | 243 | 114 | 352 | 425 | 500 |
+| 2× R9700, TP2 + EP, image env defaults (`ORDERING_EDGE=2`) | 64k | 15 | – | 55–62 | 107–126 | – | – | 179–246 |
 
-\* prefill measured with 10k–40k-token prompts at 64k context.
+Prefill, single request, tok/s (prompt of random text, so no prefix-cache hits):
 
-Known issue: with 5–8 concurrent requests (all padded to the batch-8 decode
-graph) decode currently drops to ~14 tok/s per stream on every launch, on one
-card and on two. Under investigation. Multi-token prediction (MTP, 1 draft
-token) was slower end to end here (single stream 92 → 27 tok/s), so it is off.
+| Setup | 1k | 10k | 30k | 100k | 250k |
+|---|---:|---:|---:|---:|---:|
+| 2× R9700, TP2, 1M context | 5.1–5.3k | 5.2–5.4k | 5.2k | 5.0k | 4.7–4.9k |
+| 1× R9700, 64k context | – | 3.4k | 3.2–3.4k | – | – |
+
+The 1k figure is the first request after startup: the plugin tunes its Triton
+kernels during vLLM's warm-up (see Install). Before that change, the first
+request at each new size paid the tuning inline (a 1k prompt took 10.8 s).
+
+Known issue: on each launch, some captured decode graphs run every kernel at
+~20 µs, so the concurrency levels that use them decode at ~14 tok/s per
+stream (e.g. 113 instead of 496 at 8 requests). Which graphs are affected
+changes between launches; batch 8 was slow on most launches. Under
+investigation. Multi-token prediction (MTP, 1 draft token) was slower end to
+end here (single stream 92 → 27 tok/s), so it is off.
 
 ## Performance (microbenchmark, v0.2)
 

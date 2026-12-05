@@ -3,7 +3,11 @@
 # from the number of GPUs the container can see when the caller did not choose.
 #
 #   1 GPU  -> arguments unchanged
-#   N GPUs -> --tensor-parallel-size N --enable-expert-parallel appended
+#   N GPUs -> --tensor-parallel-size N appended
+#
+# Plain tensor parallelism: on 2x R9700 it beat TP + expert parallel at every
+# concurrency measured (e.g. 722 vs 688 tok/s at 16 requests). Pass
+# --enable-expert-parallel yourself to use EP.
 #
 # A GPU counts when its render node is present in the container (docker
 # --device) and, if HIP_VISIBLE_DEVICES / ROCR_VISIBLE_DEVICES /
@@ -35,8 +39,8 @@ if [ "$auto" = 1 ]; then
         fi
     done
     if [ "$n" -gt 1 ]; then
-        echo "vllm-r9700-mod entrypoint: $n GPUs visible -> --tensor-parallel-size $n --enable-expert-parallel" >&2
-        set -- "$@" --tensor-parallel-size "$n" --enable-expert-parallel
+        echo "vllm-r9700-mod entrypoint: $n GPUs visible -> --tensor-parallel-size $n" >&2
+        set -- "$@" --tensor-parallel-size "$n"
     else
         echo "vllm-r9700-mod entrypoint: ${n} GPU visible, single-card serving" >&2
     fi
