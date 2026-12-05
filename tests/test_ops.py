@@ -7,8 +7,10 @@ import torch
 import torch.nn.functional as F
 
 from vllm_r9700_mod.ops.mxfp4_w4a8 import (
+    mxfp4_w4a4_linear,
     mxfp4_w4a8_gemm,
     mxfp4_w4a8_linear,
+    quant_mxfp4_act,
     quant_fp8_per_token,
     quant_fp8_static,
 )
@@ -114,3 +116,75 @@ def test_empty_batch():
     w, ws = _rand_mxfp4(64, 64, torch.Generator(device=DEV).manual_seed(4))
     x = torch.empty(0, 64, device=DEV, dtype=torch.bfloat16)
     assert mxfp4_w4a8_linear(x, w, ws, None, None).shape == (0, 64)
+
+
+# ---------------------------------------------------------------- W4A4 (MXFP4 activations)
+
+
+def _deq_act(q, s):
+    return q.float() * torch.exp2(s.float() - 127.0).repeat_interleave(32, dim=1)
+
+
+def _quark_qdq(x):
+    from quark.torch.kernel import mx
+
+    return mx.qdq_mxfp4(x, "even")
+
+
+def _tricky_activations(M, K, dtype, gen):
+    """Random blocks spanning many magnitudes, plus blocks of exact E2M1 tie
+    points and block maxima on both sides of the 1.75 * 2^e rounding edge."""
+    x = torch.randn(M, K, device=DEV, generator=gen)
+    mag = torch.exp2(torch.randint(-20, 12, (M, K // 32, 1), device=DEV, generator=gen).float())
+    x = (x.reshape(M, K // 32, 32) * mag).reshape(M, K)
+    ties = torch.tensor(
+        [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, 6.0, 7.0, 0.0, 0.5, 1.0, 3.0, 4.0, 0.1, 5.5]
+        * 2,
+        device=DEV,
+    )
+    for r in range(0, M, 3):
+        e = float(2 ** ((r % 9) - 4))
+        x[r, :32] = ties * e * (1 - 2 * (r % 2))
+        x[r, 32:64] = ties * e
+        x[r, 32 + (r % 32)] = 1.75 * 4 * e  # amax exactly at the rounding edge
+        if K >= 96:
+            x[r, 64:96] = ties * e
+            x[r, 64] = 1.7421875 * 4 * e  # just below the edge (bf16-exact)
+    x[1, 96:128] = 0.0  # all-zero block
+    return x.to(dtype)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_mxfp4_act_quant_bit_exact_vs_quark(dtype):
+    gen = torch.Generator(device=DEV).manual_seed(11)
+    x = _tricky_activations(48, 1024, dtype, gen)
+    if dtype == torch.float16:
+        x = x.float().clamp(-6e4, 6e4)
+        x = torch.where(x.abs() < 1e-4, torch.zeros_like(x), x).to(dtype)
+    q, s = quant_mxfp4_act(x)
+    ours = _deq_act(q, s).to(dtype)
+    ref = _quark_qdq(x)
+    torch.testing.assert_close(ours, ref, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("M", [1, 7, 64, 300])
+@pytest.mark.parametrize("N,K", [(256, 2048), (130, 96), (4096, 512)])
+def test_w4a4_gemm_matches_reference(M, N, K):
+    gen = torch.Generator(device=DEV).manual_seed(M + 13 * N + K)
+    w, ws = _rand_mxfp4(N, K, gen)
+    x = torch.randn(M, K, device=DEV, dtype=torch.bfloat16, generator=gen)
+    q, s = quant_mxfp4_act(x)
+    y = mxfp4_w4a8_gemm(q, s, w, ws, None, torch.float32)
+    ref = _deq_act(q, s) @ _ref_dequant(w, ws).T
+    torch.testing.assert_close(y, ref, rtol=1e-4, atol=1e-3 * ref.abs().max().item())
+
+
+def test_w4a4_linear_matches_vllm_emulation_numerics():
+    """Same math as vLLM's emulation (qdq activations, dequant weights)."""
+    gen = torch.Generator(device=DEV).manual_seed(21)
+    w, ws = _rand_mxfp4(512, 2048, gen)
+    x = torch.randn(33, 2048, device=DEV, dtype=torch.bfloat16, generator=gen)
+    b = torch.randn(512, device=DEV, dtype=torch.bfloat16, generator=gen)
+    y = mxfp4_w4a4_linear(x, w, ws, b).float()
+    ref = _quark_qdq(x).float() @ _ref_dequant(w, ws).T + b.float()
+    torch.testing.assert_close(y, ref, rtol=2e-2, atol=2e-2 * ref.abs().max().item())

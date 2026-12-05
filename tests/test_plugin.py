@@ -16,6 +16,30 @@ def plugins_loaded():
     load_general_plugins()
 
 
+@pytest.fixture(scope="module")
+def single_rank_tp(tmp_path_factory):
+    """A one-process tensor-parallel group, needed to create vLLM parameters."""
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.distributed import (
+        cleanup_dist_env_and_memory,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+
+    init_file = tmp_path_factory.mktemp("dist") / "init"
+    with set_current_vllm_config(VllmConfig()):
+        init_distributed_environment(
+            world_size=1,
+            rank=0,
+            distributed_init_method=f"file://{init_file}",
+            local_rank=0,
+            backend="gloo",
+        )
+        initialize_model_parallel(1, 1)
+        yield
+    cleanup_dist_env_and_memory()
+
+
 def _layer(N, K, gen, input_scale=None):
     layer = Module()
     layer.weight = Parameter(
@@ -36,7 +60,7 @@ def test_entry_point_registered_kernel_first():
     from vllm.platforms import PlatformEnum
 
     assert _POSSIBLE_MXFP4_KERNELS[PlatformEnum.ROCM][0].__name__ == (
-        "R9700W4A8MxFp4LinearKernel"
+        "R9700MxFp4LinearKernel"
     )
 
 
@@ -50,7 +74,7 @@ def test_compressed_tensors_key_selects_our_kernel():
     # Exactly the key compressed-tensors builds for a token-strategy dynamic FP8 input.
     key = create_fp8_quant_key(static=False, group_shape=GroupShape.PER_TOKEN)
     kernel = init_mxfp4_linear_kernel(activation_quant_key=key)
-    assert type(kernel).__name__ == "R9700W4A8MxFp4LinearKernel"
+    assert type(kernel).__name__ == "R9700MxFp4LinearKernel"
 
 
 def test_compressed_tensors_kernel_runs():
@@ -105,3 +129,100 @@ def test_disabled_by_env(monkeypatch):
         assert _platform.rdna4_supported()[0] is False
     finally:
         _platform.rdna4_supported.cache_clear()
+
+
+def test_compressed_tensors_w4a8_no_longer_downgraded():
+    from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_w4a8_mxfp4 import (  # noqa: E501
+        CompressedTensorsW4A8Mxfp4,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kFp8DynamicTokenSym,
+    )
+
+    scheme = CompressedTensorsW4A8Mxfp4(activation_quant_key=kFp8DynamicTokenSym)
+    assert type(scheme.kernel).__name__ == "R9700MxFp4LinearKernel"
+    assert scheme.kernel.config.activation_quant_key == kFp8DynamicTokenSym
+
+
+def test_w4a4_mxfp4_selects_our_kernel_and_matches_emulation():
+    """W4A4 MXFP4 (compressed-tensors W4A4 MXFP4, Quark w_mxfp4_a_mxfp4): our
+    kernel is chosen and agrees with the upstream emulation kernel it replaces."""
+    from vllm.model_executor.kernels.linear import init_mxfp4_linear_kernel
+    from vllm.model_executor.kernels.linear.mxfp4.base import MxFp4LinearLayerConfig
+    from vllm.model_executor.kernels.linear.mxfp4.emulation import (
+        EmulationMxfp4LinearKernel,
+    )
+    from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_w4a4_mxfp4 import (  # noqa: E501
+        CompressedTensorsW4A4Mxfp4,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp4Dynamic
+
+    assert type(CompressedTensorsW4A4Mxfp4().kernel).__name__ == "R9700MxFp4LinearKernel"
+    kernel = init_mxfp4_linear_kernel(activation_quant_key=kMxfp4Dynamic)
+    assert type(kernel).__name__ == "R9700MxFp4LinearKernel"
+
+    gen = torch.Generator(device=DEV).manual_seed(5)
+    layer = _layer(1024, 2048, gen)
+    kernel.process_weights_after_loading(layer)
+    emu = EmulationMxfp4LinearKernel(MxFp4LinearLayerConfig(kMxfp4Dynamic))
+    x = torch.randn(3, 41, 2048, device=DEV, dtype=torch.bfloat16, generator=gen)
+    b = torch.randn(1024, device=DEV, dtype=torch.bfloat16, generator=gen)
+    y = kernel.apply_weights(layer, x, b)
+    y_emu = emu.apply_weights(layer, x, b)
+    assert y.shape == y_emu.shape == (3, 41, 1024)
+    rel = (y.float() - y_emu.float()).norm() / y_emu.float().norm()
+    assert rel < 1e-2, rel
+
+
+def test_int4_w4a4_scheme_uses_native_kernel(single_rank_tp):
+    """A compressed-tensors INT4-weight / dynamic-INT4-activation layer, built
+    through the real scheme, picks our kernel and matches an integer reference."""
+    from compressed_tensors.compressors import pack_to_int32
+    from compressed_tensors.quantization import QuantizationArgs
+    from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_wNa4 import (  # noqa: E501
+        CompressedTensorsWNA4Int,
+    )
+
+    N, K, G = 384, 1024, 128
+    iq = QuantizationArgs(num_bits=4, type="int", strategy="token", symmetric=True, dynamic=True)
+    scheme = CompressedTensorsWNA4Int(
+        num_bits=4, strategy="group", group_size=G, symmetric=True, input_quant=iq
+    )
+    layer = Module()
+    with torch.device(DEV):
+        scheme.create_weights(
+            layer, N, K, [N], K, torch.bfloat16, weight_loader=lambda *a, **k: None
+        )
+    assert type(scheme.kernel).__name__ == "R9700W4A4IntLinearKernel"
+
+    gen = torch.Generator(device=DEV).manual_seed(3)
+    wi = torch.randint(-8, 8, (N, K), dtype=torch.int8, device=DEV, generator=gen)
+    ws = (torch.rand(N, K // G, device=DEV, generator=gen) * 0.02 + 1e-3).to(torch.bfloat16)
+    layer.weight_packed.data.copy_(pack_to_int32(wi.cpu(), 4).to(DEV))
+    layer.weight_scale.data.copy_(ws)
+    scheme.process_weights_after_loading(layer)
+
+    x = torch.randn(2, 9, K, device=DEV, generator=gen).to(torch.bfloat16)
+    y = scheme.apply_weights(layer, x, None)
+    assert y.shape == (2, 9, N)
+    x2 = x.reshape(-1, K).float()
+    s = x2.abs().amax(-1, keepdim=True) / torch.tensor(7.5, device=DEV)
+    qa = torch.round(x2 / s).clamp(-8, 7)
+    ref = (qa * s) @ (wi.float() * ws.float().repeat_interleave(G, dim=1)).T
+    rel = (y.reshape(-1, N).float() - ref).norm() / ref.norm()
+    assert rel < 1e-2, rel
+
+
+def test_int4_weight_only_untouched(single_rank_tp):
+    """Without INT4 activation quantization the upstream kernel choice stands."""
+    from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_wNa4 import (  # noqa: E501
+        CompressedTensorsWNA4Int,
+    )
+
+    scheme = CompressedTensorsWNA4Int(num_bits=4, strategy="group", group_size=128)
+    layer = Module()
+    with torch.device(DEV):
+        scheme.create_weights(
+            layer, 256, 512, [256], 512, torch.bfloat16, weight_loader=lambda *a, **k: None
+        )
+    assert type(scheme.kernel).__name__ != "R9700W4A4IntLinearKernel"

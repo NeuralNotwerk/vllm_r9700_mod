@@ -13,4 +13,11 @@ RUN pip install --no-cache-dir --no-deps --no-build-isolation /opt/vllm-r9700-mo
  && python3 -c "from importlib.metadata import entry_points as e; \
 assert any(p.value == 'vllm_r9700_mod:register' for p in e(group='vllm.general_plugins'))"
 
+# Pre-build the INT4 WMMA HIP extension (gfx1200/gfx1201; no GPU needed) so
+# serving does not compile it on first use. Override with
+# --build-arg R9700_ARCHS="gfx1201".
+ARG R9700_ARCHS="gfx1201;gfx1200"
+RUN VLLM_R9700_MOD_ARCHS="${R9700_ARCHS}" python3 -c \
+    "from vllm_r9700_mod.ops.int4_w4a4 import _ext; _ext(); print('INT4 WMMA extension built')"
+
 # Entrypoint and CMD are inherited: the container runs `vllm serve "$@"`.

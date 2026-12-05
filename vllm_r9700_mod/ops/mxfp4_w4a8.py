@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""W4A8 MXFP4 x FP8 GEMM for RDNA4 (gfx1200/gfx1201) in Triton.
+"""MXFP4 GEMMs for RDNA4 (gfx1200/gfx1201) in Triton: W4A8 (FP8 activations)
+and W4A4 (MXFP4 activations).
 
     Y[M, N] = (x_scale[M] * Xq[M, K]) @ dequant(Wq, Ws)[N, K]^T
 
@@ -62,7 +63,7 @@ def _e8m0_to_f32(s):
         triton.Config({"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 128}, num_warps=8),
         triton.Config({"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 64}, num_warps=8),
     ],
-    key=["M_BUCKET", "N", "K"],
+    key=["M_BUCKET", "N", "K", "ACT_MX"],
 )
 @triton.jit
 def _mxfp4_w4a8_gemm_kernel(
@@ -77,9 +78,11 @@ def _mxfp4_w4a8_gemm_kernel(
     K,
     M_BUCKET,
     stride_xm,
+    stride_xsm,
     stride_wn,
     stride_wsn,
     stride_ym,
+    ACT_MX: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -120,10 +123,18 @@ def _mxfp4_w4a8_gemm_kernel(
             s = tl.load(
                 ws_ptr + offs_n * stride_wsn + kk // 32, mask=mask_n & k_ok, other=0
             )
-            acc += part * _e8m0_to_f32(s)[None, :]
+            if ACT_MX:
+                # W4A4: the activation also carries one E8M0 scale per row per block.
+                sa = tl.load(
+                    xs_ptr + offs_m * stride_xsm + kk // 32, mask=mask_m & k_ok, other=0
+                )
+                acc += part * _e8m0_to_f32(sa)[:, None] * _e8m0_to_f32(s)[None, :]
+            else:
+                acc += part * _e8m0_to_f32(s)[None, :]
 
-    xs = tl.load(xs_ptr + offs_m, mask=mask_m, other=0.0)
-    acc = acc * xs[:, None]
+    if not ACT_MX:
+        xs = tl.load(xs_ptr + offs_m, mask=mask_m, other=0.0)
+        acc = acc * xs[:, None]
     if HAS_BIAS:
         b = tl.load(bias_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
         acc += b[None, :]
@@ -193,6 +204,73 @@ def quant_fp8_static(
     return q, scale.expand(M)
 
 
+@triton.jit
+def _quant_mxfp4_act_kernel(
+    x_ptr, q_ptr, s_ptr, M, K, stride_x, stride_q, stride_s, BLOCK_R: tl.constexpr
+):
+    """Dynamic MXFP4 activation quantization, bit-compatible with AMD Quark's
+    `qdq_mxfp4(..., "even")` (the reference vLLM's emulation uses):
+
+    * block amax is rounded to a power of two by adding a quarter ulp of the
+      2-bit mantissa window and keeping only sign+exponent (so amax >= 1.75*2^e
+      rounds up to 2^(e+1)),
+    * scale = 2^(floor(log2(rounded amax)) - 2), clamped to E8M0's range,
+    * x / scale is rounded to the E2M1 grid with ties-to-even, saturating at 6.
+
+    Output: E2M1 values stored as E4M3 bytes [M, K] (exact) and E8M0 scales
+    [M, K/32].
+    """
+    pid_r = tl.program_id(0)
+    kb = tl.program_id(1)
+    rows = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
+    rmask = rows < M
+    cols = kb * 32 + tl.arange(0, 32)
+    v = tl.load(
+        x_ptr + rows[:, None] * stride_x + cols[None, :], mask=rmask[:, None], other=0.0
+    ).to(tl.float32)
+    amax = tl.max(tl.abs(v), axis=1)
+    bits = amax.to(tl.int32, bitcast=True)
+    bits = (bits + (1 << 21)) & 0x7F800000  # fp32 equivalent of Quark's bf16/fp16 trick
+    exp_unbiased = (bits >> 23) - 127  # floor(log2) of the rounded power of two
+    e = exp_unbiased - 2 + 127
+    e = tl.where(bits == 0, 0, e)
+    e = tl.minimum(tl.maximum(e, 0), 254)
+    scale = (e << 23).to(tl.float32, bitcast=True)
+    scale = tl.where(e == 0, 5.877471754111438e-39, scale)  # 2^-127 (fp32 subnormal)
+    a = tl.abs(v) / scale[:, None]
+    code = tl.where(
+        a <= 0.25, 0,
+        tl.where(a < 0.75, 1,
+        tl.where(a <= 1.25, 2,
+        tl.where(a < 1.75, 3,
+        tl.where(a <= 2.5, 4,
+        tl.where(a < 3.5, 5,
+        tl.where(a <= 5.0, 6, 7)))))))
+    neg = (v < 0) & (code != 0)
+    q = _e2m1_to_e4m3_bits((code | tl.where(neg, 8, 0)).to(tl.uint8))
+    tl.store(
+        q_ptr + rows[:, None] * stride_q + cols[None, :],
+        q.to(tl.float8e4nv, bitcast=True),
+        mask=rmask[:, None],
+    )
+    tl.store(s_ptr + rows * stride_s + kb, e.to(tl.uint8), mask=rmask)
+
+
+def quant_mxfp4_act(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Dynamic MXFP4 activation quantization. Returns (E2M1 values as
+    float8_e4m3fn [M, K], uint8 E8M0 scales [M, K/32])."""
+    M, K = x.shape
+    assert K % MX_BLOCK == 0, f"K={K} must be a multiple of {MX_BLOCK}"
+    q = torch.empty((M, K), dtype=torch.float8_e4m3fn, device=x.device)
+    s = torch.empty((M, K // MX_BLOCK), dtype=torch.uint8, device=x.device)
+    if M:
+        BLOCK_R = 16
+        _quant_mxfp4_act_kernel[(triton.cdiv(M, BLOCK_R), K // MX_BLOCK)](
+            x, q, s, M, K, x.stride(0), q.stride(0), s.stride(0), BLOCK_R=BLOCK_R
+        )
+    return q, s
+
+
 def _m_bucket(M: int) -> int:
     # Autotune per power-of-two M bucket so decode and prefill tune separately
     # without re-tuning for every batch size.
@@ -207,6 +285,8 @@ def mxfp4_w4a8_gemm(
     bias: torch.Tensor | None,
     out_dtype: torch.dtype,
 ) -> torch.Tensor:
+    """x_scale is float32 [M] (FP8 activations) or uint8 E8M0 [M, K/32]
+    (MXFP4 activations from `quant_mxfp4_act`)."""
     M, K = xq.shape
     N = w.shape[0]
     assert K % MX_BLOCK == 0, f"K={K} must be a multiple of {MX_BLOCK}"
@@ -215,6 +295,9 @@ def mxfp4_w4a8_gemm(
     if M == 0:
         return y
     x_scale = x_scale.contiguous()
+    act_mx = x_scale.dtype == torch.uint8
+    if act_mx:
+        assert x_scale.shape == (M, K // MX_BLOCK)
 
     def grid(meta):
         return (triton.cdiv(M, meta["BLOCK_M"]), triton.cdiv(N, meta["BLOCK_N"]))
@@ -231,12 +314,26 @@ def mxfp4_w4a8_gemm(
         K,
         _m_bucket(M),
         xq.stride(0),
+        x_scale.stride(0) if act_mx else 0,
         w.stride(0),
         w_scale.stride(0),
         y.stride(0),
+        ACT_MX=act_mx,
         HAS_BIAS=bias is not None,
     )
     return y
+
+
+def mxfp4_w4a4_linear(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    w_scale: torch.Tensor,
+    bias: torch.Tensor | None,
+) -> torch.Tensor:
+    """x [M, K] bf16/fp16 -> y [M, N]. Quantizes x to MXFP4 (Quark "even"
+    semantics) and multiplies with exact products on the FP8 WMMA path."""
+    xq, xs = quant_mxfp4_act(x)
+    return mxfp4_w4a8_gemm(xq, xs, w, w_scale, bias, x.dtype)
 
 
 def mxfp4_w4a8_linear(

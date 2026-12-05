@@ -2,46 +2,81 @@
 
 A [vLLM](https://github.com/vllm-project/vllm) plugin that adds RDNA4 kernels
 (AMD Radeon AI PRO R9700 / Radeon RX 9070 family, `gfx1200`/`gfx1201`) for
-quantized formats that upstream vLLM currently only accelerates on CDNA
-(MI300/MI350) hardware.
+4-bit quantized formats that upstream vLLM currently only accelerates on CDNA
+(MI300/MI350) or NVIDIA hardware.
 
 It installs on top of the **official** vLLM ROCm image or a plain
 `pip install vllm` ROCm build. Upstream files are not modified: the package
 registers itself through vLLM's `vllm.general_plugins` entry point and is
 inactive on any other GPU.
 
-> **Status: early (v0.1).** Dense W4A8 MXFP4 layers are covered and tested.
-> MoE experts are not yet (see [Roadmap](#roadmap)). Numbers below are
-> microbenchmarks, not end-to-end serving results.
+> **Status: early (v0.2).** Dense (linear) layers are covered and tested for
+> MXFP4 W4A8, MXFP4 W4A4 and INT4 W4A4. MoE experts are not yet (see
+> [Roadmap](#roadmap)). Numbers below are microbenchmarks, not end-to-end
+> serving results.
 
 ## Why
 
-vLLM can load MXFP4-weight / FP8-activation ("W4A8 MXFP4") checkpoints in both
-the AMD Quark (`w_mxfp4_a_fp8`) and compressed-tensors formats. On RDNA4,
-however:
+What RDNA4's matrix units can do (each instruction was compiled for gfx1201 to
+check):
 
-| Path | Upstream behaviour on gfx1201 |
-|---|---|
-| Quark `QuarkW4A8_MXFP4_FP8` (dense) | AITER kernel requires `supports_mx()` (gfx95x/gfx1250 only) → **emulation** (dequantize to BF16 every call) |
-| compressed-tensors W4A8 MXFP4 (dense) | No MXFP4 linear kernel accepts FP8 activations → **silently downgraded to W4A4 emulation** |
-| MXFP4 MoE (`AITER_MXFP4_*`) | gfx950/gfx1250 only → **emulation** |
+| WMMA instruction | gfx1201 (RDNA4) | gfx950 (MI350) | gfx1250 |
+|---|---|---|---|
+| FP8 × FP8 | ✅ | ✅ | ✅ |
+| INT8 × INT8 | ✅ | ✅ | ✅ |
+| **INT4 × INT4** (`16x16x16`, `16x16x32`) | ✅ | — | — |
+| FP4/FP6/FP8 mixed (`wmma_*_f8f6f4`) | ❌ | ❌ | ✅ |
+| MX-scaled FP4 (`mfma_scale_*_f8f6f4`) | ❌ | ✅ | ❌ |
 
-RDNA4 has FP8 WMMA but no FP4 matrix instructions. Every E2M1 (FP4) value is
-exactly representable in E4M3 (FP8), so the kernels here widen weight nibbles to
-FP8 in registers, run FP8 dot products per 32-element MX block, and apply the
-E8M0 block scale to each block's partial sum in FP32.
+What upstream vLLM does with 4-bit checkpoints on RDNA4 today:
 
-## What it does today
+| Checkpoint | Upstream on gfx1201 | With this plugin |
+|---|---|---|
+| Quark `w_mxfp4_a_fp8` (MXFP4 W4A8) | AITER needs `supports_mx()` → **emulation** | FP8 WMMA kernel |
+| compressed-tensors MXFP4 W4A8 | no kernel takes FP8 activations → **silently downgraded to W4A4 emulation** | FP8 WMMA kernel, stays W4A8 |
+| Quark `w_mxfp4_a_mxfp4` / compressed-tensors MXFP4 W4A4 | **emulation** | FP8 WMMA kernel, exact W4A4 numerics |
+| compressed-tensors INT4 weights + dynamic INT4 activations (`WNA4Int`) | activation config only read by CUDA's Humming → **silently runs as W4A16** | **native INT4 WMMA** kernel |
+| MXFP4 MoE (`AITER_MXFP4_*`) | gfx950/gfx1250 only → **emulation** | not yet |
 
-* `R9700W4A8MxFp4LinearKernel`, inserted at the front of vLLM's ROCm MXFP4
-  linear-kernel list. Handles MXFP4 weights with FP8 E4M3 activations, either
-  **per-token dynamic** (compressed-tensors) or **per-tensor static** (Quark).
-* A wrapper on `QuarkW4A8_MXFP4_FP8.apply_weights` so that Quark checkpoints
-  take the same kernel instead of emulation (the AITER branch is left untouched).
-* Weights are used in the checkpoint layout (`[N, K/2]` uint8 E2M1 pairs,
-  `[N, K/32]` uint8 E8M0 scales); there is no repack and no extra memory.
-* The kernel is written in Triton and JIT-compiled for the local GPU. No
-  separate build step is needed.
+## How it works
+
+* **MXFP4 (W4A8 and W4A4).** Every E2M1 (FP4) value is exactly representable
+  in E4M3 (FP8), so weight nibbles (and, for W4A4, activation values) are widened
+  to FP8 in registers, each 32-element MX block is reduced with an FP8 dot, and
+  the E8M0 block scales are applied to that block's partial sum in FP32.
+  Products are exact; only accumulation order differs from the reference.
+  * W4A8 activations: FP8 E4M3, per-token dynamic (compressed-tensors) or
+    per-tensor static (Quark).
+  * W4A4 activations: dynamic MXFP4, quantized **bit-exactly** like AMD Quark's
+    `qdq_mxfp4(..., "even")`, which is what vLLM's emulation uses (tested on
+    tie points and block-max rounding edges, bf16 and fp16).
+  * Written in Triton, JIT-compiled for the local GPU.
+* **INT4 W4A4.** A HIP kernel on `V_WMMA_I32_16X16X32_IU4`: int32 accumulation
+  within each scale group, then FP32 with per-row activation and per-column
+  weight scales. Weights are used in the compressed-tensors pack-quantized
+  layout; the `+8` storage offset is removed once at load with a nibble XOR.
+  Activations are quantized per token or per group with compressed-tensors'
+  symmetric convention (`scale = amax / 7.5`, round-half-even, clamp to
+  [-8, 7]).
+  * gfx12 WMMA register layout (measured on hardware): lane `l` holds A row
+    (B column) `l % 16`. The int32 accumulator lane `l` holds column `l % 16`,
+    rows `(l / 16) * 8 + i`. The K order inside a fragment only has to agree
+    between A and B, so each lane loads 8 contiguous bytes straight from the
+    packed rows.
+  * Built with `torch.utils.cpp_extension` for gfx1200/gfx1201 only. The Docker
+    image builds it at image build time; elsewhere it is built on first use and
+    cached (set `VLLM_R9700_MOD_ARCHS` to change targets).
+
+Selection hooks:
+
+* `R9700MxFp4LinearKernel` is inserted at the front of vLLM's ROCm MXFP4
+  linear-kernel list. vLLM's `register_linear_kernel()` appends, which would
+  leave it behind the always-usable emulation kernel.
+* `QuarkW4A8_MXFP4_FP8` hard-codes "AITER, else emulation", so its emulation
+  branch is redirected to the same kernel.
+* `CompressedTensorsWNA4Int.create_weights` is wrapped to pick
+  `R9700W4A4IntLinearKernel` when weights are symmetric INT4 and activations
+  are symmetric dynamic INT4. INT4 weight-only layers keep upstream's choice.
 
 Set `VLLM_R9700_MOD=0` to turn everything off without uninstalling.
 
@@ -68,18 +103,20 @@ the tests afterwards.
 pip install --no-deps --no-build-isolation .
 ```
 
-`--no-deps` keeps pip from touching your ROCm builds of torch/vllm/triton.
+`--no-deps` keeps pip from touching your ROCm builds of torch/vllm/triton. The
+INT4 kernel needs `hipcc` and `ninja` at first use; without them the INT4 W4A4
+path stays disabled and the rest still works.
 
 On startup with an RDNA4 GPU you should see:
 
 ```
-vllm-r9700-mod 0.1.0 active: W4A8 MXFP4 linear (compressed-tensors, Quark)
+vllm-r9700-mod 0.2.0 active: MXFP4 W4A8/W4A4 linear (compressed-tensors, Quark), INT4 W4A4 linear (compressed-tensors)
 ```
 
 ## Tested with
 
 * vLLM `0.35.0.dev0+g683f0b06219e` (`vllm/vllm-openai-rocm:qwen4`, digest in `Dockerfile`)
-* torch 2.14 (ROCm), Triton 3.8, Python 3.14
+* torch 2.14 (ROCm 7.x), Triton 3.8, Python 3.14
 * AMD Radeon AI PRO R9700 (gfx1201, 32 GB), power-capped at 210 W
 
 ## Tests
@@ -92,49 +129,59 @@ docker run --rm --device /dev/kfd --device /dev/dri --group-add video \
   -c 'pip install -q pytest && cd /opt/vllm-r9700-mod && python3 -m pytest -q tests'
 ```
 
-* `tests/test_ops.py`: the kernel against a plain-PyTorch OCP MX reference,
-  itself cross-checked against vLLM's `dequant_mxfp4`. Includes a bit-exact
-  check of all 16 E2M1 codes, ragged shapes, bias, static and dynamic scales,
-  and empty batches.
-* `tests/test_plugin.py`: the plugin is discovered through the entry point,
-  vLLM's kernel selection picks it for the exact activation key
-  compressed-tensors builds, and the patched Quark scheme agrees with vLLM's
-  own emulation path.
+* `tests/test_ops.py`: MXFP4 kernels against a plain-PyTorch OCP MX reference
+  (cross-checked against vLLM's `dequant_mxfp4`). Includes a bit-exact check of
+  all 16 E2M1 codes and the bit-exact MXFP4 activation quantizer against Quark.
+* `tests/test_int4.py`: the INT4 kernel against exact integer references, with
+  weights packed by compressed-tensors' own `pack_to_int32`. Covers per-token
+  and per-group activations, per-group and per-channel weights, ragged shapes,
+  bias, fp16 and empty batches.
+* `tests/test_plugin.py`: entry-point discovery and kernel selection through
+  vLLM's real schemes. Checks that compressed-tensors W4A8 is no longer
+  downgraded, W4A4 MXFP4 agrees with upstream emulation, and an INT4 W4A4 layer
+  built through `CompressedTensorsWNA4Int` uses the native kernel.
 
-## Performance (microbenchmark, v0.1)
+## Performance (microbenchmark, v0.2)
 
 `python tests/bench_linear.py` on one R9700 (210 W cap). Times are in µs.
-"emul" is vLLM's fallback path (dequantize + BF16 GEMM); "bf16" is a dense BF16
-GEMM on unquantized weights, shown for reference only.
+"emul" is vLLM's MXFP4 fallback (dequantize + BF16 GEMM); "bf16" is a dense
+BF16 GEMM on unquantized weights, shown for reference only.
 
-| N × K | M | W4A8 (this) | emul | bf16 |
-|---|---:|---:|---:|---:|
-| 4096 × 2048 | 1 | 48 | 116 | 83 |
-| 4096 × 2048 | 64 | 58 | 123 | 83 |
-| 4096 × 2048 | 512 | 171 | 268 | 115 |
-| 4096 × 2048 | 4096 | 1270 | 984 | 605 |
-| 2048 × 4096 | 1 | 50 | 120 | 70 |
-| 2048 × 4096 | 64 | 60 | 282 | 114 |
-| 2048 × 4096 | 4096 | 1341 | 1679 | 629 |
-| 1024 × 2048 | 8 | 31 | 69 | 27 |
-| 2048 × 512 | 8 | 21 | 57 | 20 |
+| N × K | M | MXFP4 W4A8 | MXFP4 W4A4 | INT4 W4A4 | emul | bf16 |
+|---|---:|---:|---:|---:|---:|---:|
+| 4096 × 2048 | 1 | 48 | 48 | 60 | 112 | 89 |
+| 4096 × 2048 | 64 | 58 | 69 | 65 | 123 | 88 |
+| 4096 × 2048 | 512 | 179 | 243 | 209 | 267 | 115 |
+| 4096 × 2048 | 4096 | 1351 | 2222 | 1781 | 1009 | 605 |
+| 2048 × 4096 | 1 | 50 | 49 | 76 | 118 | 70 |
+| 2048 × 4096 | 64 | 60 | 103 | 89 | 283 | 121 |
+| 2048 × 4096 | 512 | 184 | 251 | 144 | 302 | 151 |
+| 1024 × 2048 | 512 | 92 | 107 | 78 | 172 | 39 |
+| 2048 × 512 | 512 | 74 | 84 | 57 | 166 | 32 |
 
 What this shows:
 
-* **Decode / small batches (M ≤ 64):** 2–5× faster than emulation, and about
-  as fast as or faster than BF16 while reading a quarter of the weight bytes.
-* **Large prefill batches (M ≥ 512):** this v0.1 kernel reaches ~50 TFLOPS and
-  is slower than a tuned BF16 GEMM. At M = 4096 it can be slower than emulation
-  too. Prefill tiling is the next piece of work.
+* **Decode / small batches (M ≤ 64):** all three paths are 1.5–4.7× faster
+  than emulation and match or beat BF16 while reading a quarter of the weight
+  bytes. MXFP4 W4A8 is the fastest here.
+* **Mid batches (M = 512):** the INT4 kernel is the fastest of the three on
+  most shapes.
+* **Large prefill batches (M ≥ 4096):** these first versions are slower than a
+  tuned BF16 GEMM and can lose to emulation. Prefill tiling (LDS staging,
+  larger tiles, pipelining) is the next piece of work.
+* W4A4 adds an activation-quantization pass, so for these sizes it is not
+  faster than W4A8 yet. W4A4's advantage (the 2× INT4 rate, half the
+  activation bytes) shows up once the GEMM itself is compute-bound and well
+  tiled.
 
 ## Roadmap
 
-1. Prefill: larger tiles, software pipelining, and an M-based dispatch so large
-   batches never lose to the dequantize-then-BF16 path.
-2. **MoE:** a grouped W4A8 MXFP4 expert kernel and a backend for vLLM's
-   `Mxfp4MoeBackend` oracle. This needs dynamic FP8 activation scales, which
-   upstream's Quark OCP-MX MoE path currently rejects.
-3. Fused activation quantization (currently a separate Triton pass).
+1. Prefill: LDS-staged larger tiles and pipelining for all three kernels, plus
+   an M-based dispatch so large batches never lose to dequantize-then-BF16.
+2. **MoE:** grouped expert kernels (MXFP4 W4A8/W4A4, INT4 W4A4) and a backend
+   for vLLM's MoE oracle. MXFP4 W4A8 MoE needs dynamic FP8 activation scales,
+   which upstream's Quark OCP-MX MoE path currently rejects.
+3. Fuse activation quantization into the GEMM prologue.
 4. Upstream the kernels to vLLM so this plugin becomes unnecessary.
 
 ## Design notes
@@ -143,9 +190,6 @@ What this shows:
   (when an internal moves, the plugin fails loudly at startup instead of
   silently mis-patching). It also works with pip installs, and the kernel
   classes are already shaped for an upstream PR.
-* **Selection order:** vLLM's public `register_linear_kernel()` appends, which
-  would leave the kernel behind `EmulationMxfp4LinearKernel` (always usable),
-  so the plugin inserts at the front of the ROCm list instead.
 * **Independently written.** No code from other RDNA4 kernel projects is
   included. [libr4d](https://codeberg.org/StillDeadcode/libr4d) is notable
   prior work on hand-written gfx1201 kernels.
