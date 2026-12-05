@@ -22,6 +22,8 @@ folded into the FP8 weight itself because 2^e ranges far beyond E4M3's range.
 
 from __future__ import annotations
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
@@ -147,7 +149,8 @@ def _mxfp4_w4a8_gemm_kernel(
 
 @triton.jit
 def _quant_fp8_per_token_kernel(
-    x_ptr, q_ptr, s_ptr, K, stride_x, stride_q, BLOCK: tl.constexpr
+    x_ptr, q_ptr, s_ptr, K, stride_x, stride_q, BLOCK: tl.constexpr,
+    OUT_BF16: tl.constexpr = False,
 ):
     row = tl.program_id(0)
     amax = tl.zeros((BLOCK,), dtype=tl.float32)
@@ -160,8 +163,10 @@ def _quant_fp8_per_token_kernel(
     for k0 in range(0, K, BLOCK):
         offs = k0 + tl.arange(0, BLOCK)
         v = tl.load(x_ptr + row * stride_x + offs, mask=offs < K, other=0.0)
-        q = tl.clamp(v.to(tl.float32) * inv, -448.0, 448.0)
-        tl.store(q_ptr + row * stride_q + offs, q.to(tl.float8e4nv), mask=offs < K)
+        q = tl.clamp(v.to(tl.float32) * inv, -448.0, 448.0).to(tl.float8e4nv)
+        if OUT_BF16:
+            q = q.to(tl.bfloat16)  # exact: every E4M3 value fits bf16
+        tl.store(q_ptr + row * stride_q + offs, q, mask=offs < K)
     tl.store(s_ptr + row, scale)
 
 
@@ -178,14 +183,18 @@ def _quant_fp8_static_kernel(
         tl.store(q_ptr + row * stride_q + offs, q.to(tl.float8e4nv), mask=offs < K)
 
 
-def quant_fp8_per_token(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Dynamic symmetric per-row FP8 E4M3 quantization: x ~= q * s[:, None]."""
+def quant_fp8_per_token(
+    x: torch.Tensor, out_bf16: bool = False
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Dynamic symmetric per-row FP8 E4M3 quantization: x ~= q * s[:, None].
+    With out_bf16 the E4M3 values are returned widened (exactly) to bf16."""
     M, K = x.shape
-    q = torch.empty((M, K), dtype=torch.float8_e4m3fn, device=x.device)
+    dt = torch.bfloat16 if out_bf16 else torch.float8_e4m3fn
+    q = torch.empty((M, K), dtype=dt, device=x.device)
     s = torch.empty((M,), dtype=torch.float32, device=x.device)
     if M:
         _quant_fp8_per_token_kernel[(M,)](
-            x, q, s, K, x.stride(0), q.stride(0), BLOCK=1024
+            x, q, s, K, x.stride(0), q.stride(0), BLOCK=1024, OUT_BF16=out_bf16
         )
     return q, s
 
@@ -206,7 +215,8 @@ def quant_fp8_static(
 
 @triton.jit
 def _quant_mxfp4_act_kernel(
-    x_ptr, q_ptr, s_ptr, M, K, stride_x, stride_q, stride_s, BLOCK_R: tl.constexpr
+    x_ptr, q_ptr, s_ptr, M, K, stride_x, stride_q, stride_s, BLOCK_R: tl.constexpr,
+    OUT_BF16: tl.constexpr = False,
 ):
     """Dynamic MXFP4 activation quantization, bit-compatible with AMD Quark's
     `qdq_mxfp4(..., "even")` (the reference vLLM's emulation uses):
@@ -248,25 +258,34 @@ def _quant_mxfp4_act_kernel(
         tl.where(a <= 5.0, 6, 7)))))))
     neg = (v < 0) & (code != 0)
     q = _e2m1_to_e4m3_bits((code | tl.where(neg, 8, 0)).to(tl.uint8))
+    qv = q.to(tl.float8e4nv, bitcast=True)
+    if OUT_BF16:
+        # value * 2^(e-127): exact in bf16 (same exponent range as fp32)
+        qv = (qv.to(tl.float32) * scale[:, None]).to(tl.bfloat16)
     tl.store(
         q_ptr + rows[:, None] * stride_q + cols[None, :],
-        q.to(tl.float8e4nv, bitcast=True),
+        qv,
         mask=rmask[:, None],
     )
     tl.store(s_ptr + rows * stride_s + kb, e.to(tl.uint8), mask=rmask)
 
 
-def quant_mxfp4_act(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def quant_mxfp4_act(
+    x: torch.Tensor, out_bf16: bool = False
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Dynamic MXFP4 activation quantization. Returns (E2M1 values as
-    float8_e4m3fn [M, K], uint8 E8M0 scales [M, K/32])."""
+    float8_e4m3fn [M, K], uint8 E8M0 scales [M, K/32]). With out_bf16 the
+    values come back already multiplied by their block scale, in bf16 (exact)."""
     M, K = x.shape
     assert K % MX_BLOCK == 0, f"K={K} must be a multiple of {MX_BLOCK}"
-    q = torch.empty((M, K), dtype=torch.float8_e4m3fn, device=x.device)
+    dt = torch.bfloat16 if out_bf16 else torch.float8_e4m3fn
+    q = torch.empty((M, K), dtype=dt, device=x.device)
     s = torch.empty((M, K // MX_BLOCK), dtype=torch.uint8, device=x.device)
     if M:
         BLOCK_R = 16
         _quant_mxfp4_act_kernel[(triton.cdiv(M, BLOCK_R), K // MX_BLOCK)](
-            x, q, s, M, K, x.stride(0), q.stride(0), s.stride(0), BLOCK_R=BLOCK_R
+            x, q, s, M, K, x.stride(0), q.stride(0), s.stride(0), BLOCK_R=BLOCK_R,
+            OUT_BF16=out_bf16,
         )
     return q, s
 
@@ -324,6 +343,39 @@ def mxfp4_w4a8_gemm(
     return y
 
 
+# Up to this many rows, linear layers run on the HIP GEMV (csrc/
+# moe_gemv_mxfp4.hip, as a single "expert"): decode batches are weight-
+# bandwidth bound and the WMMA GEMM wastes most of each 16-row tile.
+GEMV_MAX_M = 2
+
+
+def _use_gemv(x: torch.Tensor, w: torch.Tensor) -> bool:
+    if x.shape[0] > GEMV_MAX_M or x.shape[0] == 0:
+        return False
+    if w.stride(1) != 1 or w.stride(0) % 16:
+        return False
+    from .moe_gemv import available, k_supported
+
+    return k_supported(x.shape[1]) and available()
+
+
+@functools.cache
+def _zero_ids(device) -> torch.Tensor:
+    return torch.zeros(GEMV_MAX_M, dtype=torch.int32, device=device)
+
+
+def _gemv_linear(xv, row_scale, w, w_scale, bias, out_dtype):
+    from .moe_gemv import moe_gemv
+
+    M = xv.shape[0]
+    y = torch.empty((M, w.shape[0]), dtype=out_dtype, device=xv.device)
+    ids = _zero_ids(xv.device)[:M]
+    moe_gemv(xv, row_scale, w.unsqueeze(0), w_scale.unsqueeze(0), y, ids, None, 1, None)
+    if bias is not None:
+        y += bias
+    return y
+
+
 def mxfp4_w4a4_linear(
     x: torch.Tensor,
     w: torch.Tensor,
@@ -332,6 +384,9 @@ def mxfp4_w4a4_linear(
 ) -> torch.Tensor:
     """x [M, K] bf16/fp16 -> y [M, N]. Quantizes x to MXFP4 (Quark "even"
     semantics) and multiplies with exact products on the FP8 WMMA path."""
+    if _use_gemv(x, w):
+        xv, _ = quant_mxfp4_act(x, out_bf16=True)
+        return _gemv_linear(xv, None, w, w_scale, bias, x.dtype)
     xq, xs = quant_mxfp4_act(x)
     return mxfp4_w4a8_gemm(xq, xs, w, w_scale, bias, x.dtype)
 
@@ -345,6 +400,9 @@ def mxfp4_w4a8_linear(
 ) -> torch.Tensor:
     """x [M, K] bf16/fp16 -> y [M, N] in x.dtype. Quantizes x to FP8 itself:
     per-token dynamic, or per-tensor with `static_input_scale`."""
+    if static_input_scale is None and _use_gemv(x, w):
+        xv, xs = quant_fp8_per_token(x, out_bf16=True)
+        return _gemv_linear(xv, xs, w, w_scale, bias, x.dtype)
     if static_input_scale is None:
         xq, xs = quant_fp8_per_token(x)
     else:

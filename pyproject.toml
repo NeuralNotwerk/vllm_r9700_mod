@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vllm-r9700-mod"
-version = "0.2.0"
+version = "0.3.0"
 description = "vLLM plugin: RDNA4 (Radeon AI PRO R9700, gfx1201) kernels for MXFP4 W4A8/W4A4 and INT4 W4A4"
 readme = "README.md"
 license = "Apache-2.0"

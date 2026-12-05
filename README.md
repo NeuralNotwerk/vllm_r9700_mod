@@ -10,10 +10,11 @@ It installs on top of the **official** vLLM ROCm image or a plain
 registers itself through vLLM's `vllm.general_plugins` entry point and is
 inactive on any other GPU.
 
-> **Status: early (v0.2).** Dense (linear) layers are covered and tested for
-> MXFP4 W4A8, MXFP4 W4A4 and INT4 W4A4. MoE experts are not yet (see
-> [Roadmap](#roadmap)). Numbers below are microbenchmarks, not end-to-end
-> serving results.
+> **Status: v0.3.** Dense (linear) layers: MXFP4 W4A8, MXFP4 W4A4, INT4 W4A4.
+> MoE experts: MXFP4 W4A16/W4A8/W4A4. End-to-end serving numbers for
+> Qwen4-35B-A3B on two R9700s are [below](#serving-results-v03). The plugin
+> also fixes two ROCm runtime defaults that otherwise cripple RDNA4 serving
+> ([Runtime settings](#runtime-settings-read-this-first)).
 
 ## Why
 
@@ -36,7 +37,7 @@ What upstream vLLM does with 4-bit checkpoints on RDNA4 today:
 | compressed-tensors MXFP4 W4A8 | no kernel takes FP8 activations → **silently downgraded to W4A4 emulation** | FP8 WMMA kernel, stays W4A8 |
 | Quark `w_mxfp4_a_mxfp4` / compressed-tensors MXFP4 W4A4 | **emulation** | FP8 WMMA kernel, exact W4A4 numerics |
 | compressed-tensors INT4 weights + dynamic INT4 activations (`WNA4Int`) | activation config only read by CUDA's Humming → **silently runs as W4A16** | **native INT4 WMMA** kernel |
-| MXFP4 MoE (`AITER_MXFP4_*`) | gfx950/gfx1250 only → **emulation** | not yet |
+| MXFP4 MoE (`AITER_MXFP4_*`) | gfx950/gfx1250 only → **emulation** (W4A8 checkpoints also lose their FP8 activations and run as W4A16) | grouped Triton kernel (prefill) + HIP GEMV (decode), keeps W4A8 |
 
 ## How it works
 
@@ -67,6 +68,19 @@ What upstream vLLM does with 4-bit checkpoints on RDNA4 today:
     image builds it at image build time; elsewhere it is built on first use and
     cached (set `VLLM_R9700_MOD_ARCHS` to change targets).
 
+* **MXFP4 MoE experts.** vLLM keeps its EMULATION backend selected (so the
+  weights stay in the plain OCP MX layout) and the plugin swaps in an experts
+  class that runs RDNA4 kernels, with the activation format taken from the
+  method's activation key (FP8 per-token → W4A8, MXFP4 → W4A4, none → W4A16):
+  * prefill / large batches: a grouped Triton GEMM over `moe_align_block_size`
+    blocks, FP8 WMMA for W4A8/W4A4, exact products;
+  * decode (few rows per expert): a HIP GEMV (`csrc/moe_gemv_mxfp4.hip`) that
+    reads the expert straight from `topk_ids` (no sort/align pass), honours
+    `expert_map` under expert parallelism, streams each 32-value MX block with
+    one 16-byte load and reduces with wave shuffles. The same GEMV also serves
+    dense MXFP4 layers at M ≤ 2.
+  * LoRA, expert biases and other OCP MX schemes go back to upstream unchanged.
+
 Selection hooks:
 
 * `R9700MxFp4LinearKernel` is inserted at the front of vLLM's ROCm MXFP4
@@ -79,6 +93,20 @@ Selection hooks:
   are symmetric dynamic INT4. INT4 weight-only layers keep upstream's choice.
 
 Set `VLLM_R9700_MOD=0` to turn everything off without uninstalling.
+
+## Runtime settings (read this first)
+
+Two environment defaults in the vLLM ROCm images break RDNA4 serving. The
+plugin replaces those exact values at load (before vLLM spawns the engine and
+workers, which inherit them) and logs what it changed; any other explicit value
+is left alone. `VLLM_R9700_MOD_RUNTIME_ENV=0` disables this.
+
+| Variable | Image default | Effect on R9700 | Set to |
+|---|---|---|---|
+| `DEBUG_CLR_DEVICE_ORDERING_EDGE` | `2` | A HIP graph that forks to a side stream more than a few times (vLLM does in every layer) runs **every** kernel at ~20–48 µs instead of 2–3 µs. Decode is pinned near 15 tok/s per stream at any batch size. Repro: 20 forks × 25 tiny adds = 24 ms vs 1.5 ms. | `0` |
+| `HSA_ENABLE_IPC_MODE_LEGACY` | `1` | RCCL's `hipIpcGetMemHandle` fails between R9700s, so tensor parallelism cannot start. With `0`, RCCL runs P2P card-to-card (tested through a PCIe switch). | `0` |
+
+The Docker image also bakes both values in.
 
 ## Install
 
@@ -93,9 +121,15 @@ docker run --rm -it \
   vllm-r9700-mod <model> [vllm serve args...]
 ```
 
-The `Dockerfile` pins the base image by digest because the plugin hooks vLLM
-internals; override with `--build-arg BASE_IMAGE=...` at your own risk and run
-the tests afterwards.
+The image's entrypoint is `vllm serve`. When more than one GPU is visible to
+the container and you pass no `-tp`/`-pp`/`-dp`, it appends
+`--tensor-parallel-size N --enable-expert-parallel`; with one GPU the
+arguments are unchanged. `VLLM_R9700_AUTO_TP=0` turns this off.
+
+The `Dockerfile` rebuilds mainline vLLM at a pinned commit for gfx1200/gfx1201
+on top of a pinned vLLM ROCm nightly (the nightly's compiled ops only carry
+CDNA code), then installs the plugin. The plugin hooks vLLM internals, so move
+both pins together and rerun the tests.
 
 ### pip (into an existing ROCm vLLM environment)
 
@@ -110,12 +144,12 @@ path stays disabled and the rest still works.
 On startup with an RDNA4 GPU you should see:
 
 ```
-vllm-r9700-mod 0.2.0 active: MXFP4 W4A8/W4A4 linear (compressed-tensors, Quark), INT4 W4A4 linear (compressed-tensors)
+vllm-r9700-mod 0.3.0 active: MXFP4 W4A8/W4A4 linear (compressed-tensors, Quark), INT4 W4A4 linear (compressed-tensors), MXFP4 MoE experts (W4A16/W4A8/W4A4)
 ```
 
 ## Tested with
 
-* vLLM `0.35.0.dev0+g683f0b06219e` (`vllm/vllm-openai-rocm:qwen4`, digest in `Dockerfile`)
+* mainline vLLM `d4d53138` rebuilt for gfx1200/gfx1201 on `vllm/vllm-openai-rocm:nightly-9bf39207` (pins in `Dockerfile`)
 * torch 2.14 (ROCm 7.x), Triton 3.8, Python 3.14
 * AMD Radeon AI PRO R9700 (gfx1201, 32 GB), power-capped at 210 W
 
@@ -140,6 +174,49 @@ docker run --rm --device /dev/kfd --device /dev/dri --group-add video \
   vLLM's real schemes. Checks that compressed-tensors W4A8 is no longer
   downgraded, W4A4 MXFP4 agrees with upstream emulation, and an INT4 W4A4 layer
   built through `CompressedTensorsWNA4Int` uses the native kernel.
+
+* `tests/test_moe.py`, `tests/test_moe_plugin.py`: grouped MoE kernel and
+  decode GEMV against a per-token reference (W4A16/W4A8/W4A4, expert maps),
+  and selection through vLLM's real `Mxfp4MoEMethod`.
+* `tests/test_quantize_tool.py`: the checkpoint converter's MXFP4 encoding.
+* `tests/test_runtime_env.py`: the runtime-settings logic (runs without a GPU).
+
+## Making a checkpoint
+
+`tools/quantize_mxfp4.py` converts a BF16 Hugging Face checkpoint to
+compressed-tensors MXFP4 (`mxfp4-pack-quantized`) with dynamic per-token FP8
+activations (W4A8), or weight-only with `--weight-only`. No calibration data:
+round-to-nearest E2M1, and per 32-block the E8M0 exponent is the OCP rule or
+one step above it, whichever has lower squared error. Fused Qwen3.5/Qwen4
+expert tensors are split per expert. Defaults target Qwen4-35B-A3B; the
+patterns are command-line options.
+
+```bash
+python tools/quantize_mxfp4.py SRC_DIR DST_DIR [--device cuda] [--weight-only]
+```
+
+Example output: [NeuralNotwerk/Qwen4-35B-A3B-Uncensored-MXFP4-W4A8](https://huggingface.co/NeuralNotwerk/Qwen4-35B-A3B-Uncensored-MXFP4-W4A8).
+
+## Serving results (v0.3)
+
+Qwen4-35B-A3B (uncensored variant) converted with the tool above: MXFP4
+weights, dynamic FP8 activations. R9700s power-capped at 210 W. vLLM default
+CUDA/HIP graph capture sizes, `--max-num-seqs 16`, no speculative decoding.
+"Requests" are real concurrent client requests of 200 output tokens each;
+values are aggregate output tok/s.
+
+| Setup | Context | 1 | 2 | 4 | 9 | 12 | 16 | Prefill |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 2× R9700, TP2 + expert parallel | 1M (1.36M-token KV pool) | 89 | 158 | 283 | 452 | 576 | **688** | ~5.3k tok/s* |
+| 1× R9700 | 64k | 82 | – | 241 | 350 | – | 497 | ~3.0–3.7k tok/s* |
+| 2× R9700, TP2 + EP, image env defaults (`ORDERING_EDGE=2`) | 64k | 15 | – | 55–62 | – | – | 179–246 | ~4.3–5.1k tok/s* |
+
+\* prefill measured with 10k–40k-token prompts at 64k context.
+
+Known issue: with 5–8 concurrent requests (all padded to the batch-8 decode
+graph) decode currently drops to ~14 tok/s per stream on every launch, on one
+card and on two. Under investigation. Multi-token prediction (MTP, 1 draft
+token) was slower end to end here (single stream 92 → 27 tok/s), so it is off.
 
 ## Performance (microbenchmark, v0.2)
 
@@ -178,11 +255,10 @@ What this shows:
 
 1. Prefill: LDS-staged larger tiles and pipelining for all three kernels, plus
    an M-based dispatch so large batches never lose to dequantize-then-BF16.
-2. **MoE:** grouped expert kernels (MXFP4 W4A8/W4A4, INT4 W4A4) and a backend
-   for vLLM's MoE oracle. MXFP4 W4A8 MoE needs dynamic FP8 activation scales,
-   which upstream's Quark OCP-MX MoE path currently rejects.
-3. Fuse activation quantization into the GEMM prologue.
-4. Upstream the kernels to vLLM so this plugin becomes unnecessary.
+2. Find and fix the batch-8 decode-graph slowdown (see Serving results).
+3. INT4 W4A4 MoE experts.
+4. Fuse activation quantization into the GEMM prologue.
+5. Upstream the kernels to vLLM so this plugin becomes unnecessary.
 
 ## Design notes
 

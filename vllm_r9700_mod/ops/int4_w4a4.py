@@ -18,58 +18,16 @@ Conventions (compressed-tensors, symmetric int4):
 from __future__ import annotations
 
 import functools
-import os
-from pathlib import Path
-
 import torch
 import triton
 import triton.language as tl
 
-_CSRC = Path(__file__).resolve().parent.parent / "csrc" / "w4a4_int.hip"
-
-
-def _staged_source() -> str:
-    """Copy the kernel source to a writable cache dir: torch's ROCm build
-    hipifies sources in place, which must not touch the installed package."""
-    import hashlib
-    import shutil
-
-    src = _CSRC.read_bytes()
-    root = Path(
-        os.environ.get("VLLM_R9700_MOD_CACHE")
-        or Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "vllm_r9700_mod"
-    )
-    dst = root / "src" / hashlib.sha256(src).hexdigest()[:16] / _CSRC.name
-    if not dst.exists():
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dst.with_suffix(f".tmp{os.getpid()}")
-        shutil.copyfile(_CSRC, tmp)
-        os.replace(tmp, dst)
-    return str(dst)
-
-
 @functools.cache
 def _ext():
-    from torch.utils.cpp_extension import load
+    # Only RDNA4: the IU4 WMMA builtin does not exist before gfx12.
+    from ._build import build
 
-    # Build only for RDNA4: torch otherwise targets its whole default arch list,
-    # and the IU4 WMMA builtin does not exist before gfx12.
-    archs = os.environ.get("VLLM_R9700_MOD_ARCHS", "gfx1201;gfx1200")
-    saved = os.environ.get("PYTORCH_ROCM_ARCH")
-    os.environ["PYTORCH_ROCM_ARCH"] = archs
-    try:
-        return load(
-            name="vllm_r9700_mod_w4a4_int",
-            sources=[_staged_source()],
-            extra_cflags=["-O3"],
-            extra_cuda_cflags=["-O3"],
-            verbose=bool(os.environ.get("VLLM_R9700_MOD_VERBOSE_BUILD")),
-        )
-    finally:
-        if saved is None:
-            os.environ.pop("PYTORCH_ROCM_ARCH", None)
-        else:
-            os.environ["PYTORCH_ROCM_ARCH"] = saved
+    return build("vllm_r9700_mod_w4a4_int", "w4a4_int.hip")
 
 
 def extension_available() -> tuple[bool, str | None]:

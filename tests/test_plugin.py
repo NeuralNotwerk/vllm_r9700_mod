@@ -9,11 +9,7 @@ from torch.nn import Module, Parameter
 DEV = "cuda"
 
 
-@pytest.fixture(scope="module", autouse=True)
-def plugins_loaded():
-    from vllm.plugins import load_general_plugins
-
-    load_general_plugins()
+pytestmark = pytest.mark.usefixtures("plugins_loaded")
 
 
 @pytest.fixture(scope="module")
@@ -226,3 +222,11 @@ def test_int4_weight_only_untouched(single_rank_tp):
             layer, 256, 512, [256], 512, torch.bfloat16, weight_loader=lambda *a, **k: None
         )
     assert type(scheme.kernel).__name__ != "R9700W4A4IntLinearKernel"
+
+
+def test_plugin_state_is_part_of_compile_cache_key():
+    import vllm.envs as envs
+
+    import vllm_r9700_mod
+
+    assert envs.compile_factors()["VLLM_R9700_MOD"] == "on-" + vllm_r9700_mod.__version__
