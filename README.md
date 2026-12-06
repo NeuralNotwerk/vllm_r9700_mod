@@ -202,10 +202,23 @@ expert tensors are split per expert. Defaults target Qwen4-35B-A3B; the
 patterns are command-line options.
 
 ```bash
-python tools/quantize_mxfp4.py SRC_DIR DST_DIR [--device cuda] [--weight-only]
+python tools/quantize_mxfp4.py SRC_DIR DST_DIR [--device cuda] [--weight-only] [--fp8-dense]
 ```
 
-Example output: [NeuralNotwerk/Qwen4-35B-A3B-Uncensored-MXFP4-W4A8](https://huggingface.co/NeuralNotwerk/Qwen4-35B-A3B-Uncensored-MXFP4-W4A8).
+`--fp8-dense` (recommended) keeps the routed experts MXFP4 but stores the dense
+linears (attention `q/k/v/o_proj`, Gated DeltaNet `in_proj_qkv/z` and `out_proj`,
+shared expert) as FP8 E4M3 with per-output-channel scales and dynamic per-token
+FP8 activations, as a second compressed-tensors config group. vLLM serves those
+with its own FP8 kernel. On Qwen4-35B-A3B-Uncensored-Heretic-v2 it costs 0.6 GiB
+and scored 76.0% vs 74.1% on MMLU (all 14,042 questions, paired z = 6.1);
+HumanEval and refusals were unchanged within noise. It did not fit a KV cache on
+one 32 GB R9700 at `--gpu-memory-utilization 0.92`; use two cards.
+
+Example outputs:
+[NeuralNotwerk/Qwen4-35B-A3B-Uncensored-Heretic-v2-MXFP4-W4A8-FP8dense-R9700](https://huggingface.co/NeuralNotwerk/Qwen4-35B-A3B-Uncensored-Heretic-v2-MXFP4-W4A8-FP8dense-R9700)
+(`--fp8-dense`),
+[NeuralNotwerk/Qwen4-35B-A3B-Uncensored-Heretic-v2-MXFP4-W4A8-R9700](https://huggingface.co/NeuralNotwerk/Qwen4-35B-A3B-Uncensored-Heretic-v2-MXFP4-W4A8-R9700)
+and [NeuralNotwerk/Qwen4-35B-A3B-Uncensored-MXFP4-W4A8](https://huggingface.co/NeuralNotwerk/Qwen4-35B-A3B-Uncensored-MXFP4-W4A8).
 
 ## Serving results (v0.3)
 
