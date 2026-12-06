@@ -96,7 +96,7 @@ Set `VLLM_R9700_MOD=0` to turn everything off without uninstalling.
 
 ## Runtime settings (read this first)
 
-Two environment defaults in the vLLM ROCm images break RDNA4 serving. The
+Three HIP/HSA runtime defaults break RDNA4 serving. The
 plugin replaces those exact values at load (before vLLM spawns the engine and
 workers, which inherit them) and logs what it changed; any other explicit value
 is left alone. `VLLM_R9700_MOD_RUNTIME_ENV=0` disables this.
@@ -104,9 +104,10 @@ is left alone. `VLLM_R9700_MOD_RUNTIME_ENV=0` disables this.
 | Variable | Image default | Effect on R9700 | Set to |
 |---|---|---|---|
 | `DEBUG_CLR_DEVICE_ORDERING_EDGE` | `2` | A HIP graph that forks to a side stream more than a few times (vLLM does in every layer) runs **every** kernel at ~20–48 µs instead of 2–3 µs. Decode is pinned near 15 tok/s per stream at any batch size. Repro: 20 forks × 25 tiny adds = 24 ms vs 1.5 ms. | `0` |
+| `GPU_MAX_HW_QUEUES` | `4` (HIP default) | With more than one hardware queue, some captured decode graphs run **every** kernel at ~20 µs, so the batch sizes that use them decode at ~14 tok/s per stream. Which batch sizes are hit changes per launch. PyTorch turns on rocprofiler queue interception whenever it is imported, and that partly hides the problem; with interception off (`ROCPROFILER_REGISTER_ENABLED=0`) every graph is slow. One queue is the only setting that made every graph fast on both TP1 and TP2 (16 was clean on TP1 but not TP2). Costs ~5–10% against a lucky multi-queue launch. Values 2–4 are replaced. | `1` |
 | `HSA_ENABLE_IPC_MODE_LEGACY` | `1` | RCCL's `hipIpcGetMemHandle` fails between R9700s, so tensor parallelism cannot start. With `0`, RCCL runs P2P card-to-card (tested through a PCIe switch). | `0` |
 
-The Docker image also bakes both values in.
+The Docker image also bakes these values in.
 
 ## Install
 
@@ -214,14 +215,15 @@ CUDA/HIP graph capture sizes, `--max-num-seqs 16`, no speculative decoding.
 "Requests" are real concurrent client requests of 200 output tokens each;
 values are aggregate output tok/s.
 
-Decode, aggregate output tok/s by concurrent requests (best launch; see the
-known issue below):
+Decode, aggregate output tok/s by concurrent requests:
 
 | Setup | Context | 1 | 2 | 4 | 8 | 9 | 12 | 16 |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| 2× R9700, TP2 | 1M (1.36M-token KV pool) | 94 | 163 | 294 | 496 | 490 | 599 | **762** |
-| 2× R9700, TP2 + expert parallel | 1M | 89 | 165 | 283 | 113 | 454 | 576 | 688 |
-| 1× R9700 | 64k | 82 | 146 | 243 | 114 | 352 | 425 | 500 |
+| **2× R9700, TP2, `GPU_MAX_HW_QUEUES=1` (default)** | 1M | 86 | 169 | 268 | 446 | 444 | 547 | **684** |
+| **1× R9700, `GPU_MAX_HW_QUEUES=1` (default)** | 64k | 82 | 151 | 227 | 372 | 343 | 420 | 504 |
+| 2× R9700, TP2, 4 queues, best launch | 1M (1.36M-token KV pool) | 94 | 163 | 294 | 496 | 490 | 599 | **762** |
+| 2× R9700, TP2 + expert parallel, 4 queues | 1M | 89 | 165 | 283 | 113 | 454 | 576 | 688 |
+| 1× R9700, 4 queues | 64k | 82 | 146 | 243 | 114 | 352 | 425 | 500 |
 | 2× R9700, TP2 + EP, image env defaults (`ORDERING_EDGE=2`) | 64k | 15 | – | 55–62 | 107–126 | – | – | 179–246 |
 
 Prefill, single request, tok/s (prompt of random text, so no prefix-cache hits):
@@ -235,11 +237,10 @@ The 1k figure is the first request after startup: the plugin tunes its Triton
 kernels during vLLM's warm-up (see Install). Before that change, the first
 request at each new size paid the tuning inline (a 1k prompt took 10.8 s).
 
-Known issue: on each launch, some captured decode graphs run every kernel at
-~20 µs, so the concurrency levels that use them decode at ~14 tok/s per
-stream (e.g. 113 instead of 496 at 8 requests). Which graphs are affected
-changes between launches; batch 8 was slow on most launches. Under
-investigation. Multi-token prediction (MTP, 1 draft token) was slower end to
+The 4-queue rows show the multi-queue problem (see Runtime settings): the 113
+and 114 at 8 requests are slow graphs, and the TP2 row is the one launch where
+batch 8 happened to be fast. One queue gives up that lucky headroom for every
+level being fast on every launch. Multi-token prediction (MTP, 1 draft token) was slower end to
 end here (single stream 92 → 27 tok/s), so it is off.
 
 ## Performance (microbenchmark, v0.2)

@@ -24,6 +24,15 @@ SETTINGS: dict[str, tuple[str, tuple[str, ...], str]] = {
         "(vLLM does so in every layer) runs each kernel at ~20-48 us instead of "
         "~2-3 us, capping decode near 15 tok/s per stream",
     ),
+    "GPU_MAX_HW_QUEUES": (
+        "1",
+        ("2", "3", "4"),
+        "with more than one HIP hardware queue, captured graphs on RDNA4 run every "
+        "kernel at ~20 us (~14 tok/s per stream); which batch sizes are hit changes "
+        "per launch, and rocprofiler queue interception (on whenever torch is "
+        "imported) only partly hides it. One queue makes every graph fast on TP1 and "
+        "TP2, at a 5-10% cost versus a lucky multi-queue launch",
+    ),
     "HSA_ENABLE_IPC_MODE_LEGACY": (
         "0",
         ("1",),

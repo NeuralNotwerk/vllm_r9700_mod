@@ -101,7 +101,33 @@ def quantize_mxfp4(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return packed, scale
 
 
-def build_config(src_cfg: dict, weight_only: bool) -> dict:
+def quantize_fp8(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """[N, K] -> (float8_e4m3fn [N, K], float32 per-output-channel scale [N, 1])."""
+    x = w.float()
+    scale = (x.abs().amax(-1, keepdim=True) / 448.0).clamp(min=1e-12)
+    q = (x / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    return q.contiguous(), scale.contiguous()
+
+
+def _fp8_group(targets: list[str], weight_only: bool) -> dict:
+    return {
+        "targets": targets,
+        "weights": {
+            "num_bits": 8, "type": "float", "symmetric": True, "strategy": "channel",
+            "group_size": None, "dynamic": False, "actorder": None, "block_structure": None,
+            "observer": None, "observer_kwargs": {}, "scale_dtype": None, "zp_dtype": None,
+        },
+        "input_activations": None if weight_only else {
+            "num_bits": 8, "type": "float", "symmetric": True, "strategy": "token",
+            "dynamic": True, "group_size": None, "actorder": None, "block_structure": None,
+            "observer": None, "observer_kwargs": {}, "scale_dtype": None, "zp_dtype": None,
+        },
+        "output_activations": None,
+        "format": "float-quantized",
+    }
+
+
+def build_config(src_cfg: dict, weight_only: bool, fp8_targets: list[str] | None = None) -> dict:
     weights = {
         "num_bits": 4, "type": "float", "symmetric": True, "strategy": "group",
         "group_size": 32, "dynamic": False, "scale_dtype": "torch.uint8",
@@ -131,6 +157,10 @@ def build_config(src_cfg: dict, weight_only: bool) -> dict:
         "ignore": IGNORE,
         "kv_cache_scheme": None,
     }
+    if fp8_targets:
+        # Regex targets on the unfused checkpoint names; vLLM matches names (and fused
+        # layers through their components) before the "Linear" class target of group_0.
+        cfg["quantization_config"]["config_groups"]["group_1"] = _fp8_group(fp8_targets, weight_only)
     return cfg
 
 
@@ -141,6 +171,9 @@ def main():
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--weight-only", action="store_true")
     ap.add_argument("--shard-bytes", type=int, default=4 << 30)
+    ap.add_argument("--fp8-dense", action="store_true",
+                    help="store the dense --quantize linears (attention, DeltaNet, shared expert) as "
+                         "FP8 E4M3 per-channel instead of MXFP4; routed experts stay MXFP4")
     args = ap.parse_args()
     quant_re = [re.compile(p) for p in QUANTIZE]
 
@@ -192,9 +225,13 @@ def main():
                             put(f"{p}.{e}.{nm}.weight_scale", s)
                     stats["experts"] += 1
                 elif not k.startswith(SKIP_PREFIXES) and any(r.search(k) for r in quant_re):
-                    q, s = quantize_mxfp4(t.to(args.device))
                     base = k[: -len(".weight")]
-                    put(f"{base}.weight_packed", q)
+                    if args.fp8_dense:
+                        q, s = quantize_fp8(t.to(args.device))
+                        put(f"{base}.weight", q)
+                    else:
+                        q, s = quantize_mxfp4(t.to(args.device))
+                        put(f"{base}.weight_packed", q)
                     put(f"{base}.weight_scale", s)
                     stats["quantized"] += 1
                 else:
@@ -210,7 +247,8 @@ def main():
         indent=2,
     )
     cfg = json.load(open(os.path.join(args.src, "config.json")))
-    json.dump(build_config(cfg, args.weight_only),
+    fp8_targets = ["re:.*" + p.replace(r"\.weight$", "$") for p in QUANTIZE] if args.fp8_dense else None
+    json.dump(build_config(cfg, args.weight_only, fp8_targets),
               open(os.path.join(args.dst, "config.json"), "w"), indent=2)
     for fn in os.listdir(args.src):
         if fn.endswith(".safetensors") or fn in ("config.json", "model.safetensors.index.json"):

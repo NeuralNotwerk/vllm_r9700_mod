@@ -9,7 +9,7 @@ nothing. Set VLLM_R9700_MOD=0 to disable.
 
 from __future__ import annotations
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 _done = False
 

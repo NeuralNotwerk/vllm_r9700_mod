@@ -71,9 +71,12 @@ RUN VLLM_R9700_MOD_ARCHS="${R9700_ARCHS}" python3 -c \
 #   near 15 tok/s per stream. 0 restores normal graph dispatch.
 # - HSA_ENABLE_IPC_MODE_LEGACY=1 (base image) makes RCCL's hipIpcGetMemHandle
 #   fail between R9700s, so tensor parallelism cannot start.
+# - GPU_MAX_HW_QUEUES=1: with more than one hardware queue, captured graphs
+#   run every kernel at ~20 us at batch sizes that change per launch.
 # - TRITON_CACHE_DIR under /root/.cache/vllm: mount that directory as a volume
 #   and compiled kernels plus the plugin's autotune results survive restarts.
 ENV DEBUG_CLR_DEVICE_ORDERING_EDGE=0 \
+    GPU_MAX_HW_QUEUES=1 \
     HSA_ENABLE_IPC_MODE_LEGACY=0 \
     TRITON_CACHE_DIR=/root/.cache/vllm/triton
 
